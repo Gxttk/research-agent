@@ -1,0 +1,15 @@
+# 密钥与本地配置
+.env
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 生成的报告产物
+outputs/
+
+# IDE
+.idea/
+.vscode/
