@@ -33,6 +33,10 @@ def main():
         "scraped_urls": [],
         "scraped_contents": [],
         "loop_count": 0,
+        "quality_feedback": "",
+        "quality_passed": False,
+        "needs_more_info": False,
+        "rewrite_count": 0,
     }
 
     print(f"开始调研主题：{topic}\n")
@@ -50,6 +54,7 @@ def main():
     rag_count = sum(1 for r in result["search_results"] if r.get("source") == "rag")
     print(f"素材来源：网页 {web_count} 条 / 本地RAG {rag_count} 条")
     print(f"抓取正文数量：{len(result['scraped_contents'])}")
+    print(f"报告重写次数：{result['rewrite_count']}")
 
     # 报告落盘：写入 outputs 目录下的 markdown 文件
     output_dir = Path("outputs")

@@ -1,4 +1,4 @@
-"""核心业务节点：规划 → 双路检索 → 合并 → 抓取 → 撰写 → 评审。"""
+"""核心业务节点：规划 → 双路检索 → 合并 → 抓取 → 撰写 → 信息评审 → 质量评审。"""
 import json
 import re
 from typing import Any, Dict, List
@@ -19,6 +19,8 @@ MAX_SCRAPED_LEN = 2500
 MAX_CONTEXT_LEN = 12000
 # 每轮拆解的查询词数量
 NUM_QUERIES = 4
+# 内层循环最大重写次数（防死循环）
+MAX_REWRITES = 2
 
 
 def _clean_text(text: str) -> str:
@@ -58,12 +60,19 @@ def _parse_queries(text: str, fallback: List[str]) -> List[str]:
 def plan_node(state: ResearchState) -> Dict[str, Any]:
     """把主题（结合上轮评审反馈）拆解成多个互补的搜索查询词。"""
     topic = state["topic"]
-    critique = state.get("critique", "")
+
+    # 反馈有两个来源：信息评审（critique）说信息不足，质量评审（quality_feedback）说缺数据
+    feedback_parts = []
+    if not state.get("is_passed", True) and state.get("critique", "").strip():
+        feedback_parts.append(f"信息缺口：{state['critique']}")
+    if state.get("needs_more_info") and state.get("quality_feedback", "").strip():
+        feedback_parts.append(f"需补充的数据：{state['quality_feedback']}")
 
     feedback = ""
-    if critique:
+    if feedback_parts:
         feedback = (
-            f"\n上一轮评审指出以下信息缺口，请针对性地补充新的查询词：{critique}"
+            "\n上一轮评审指出以下缺口，请针对性地生成新的查询词：\n"
+            + "\n".join(feedback_parts)
         )
 
     prompt = ChatPromptTemplate.from_template(
@@ -153,6 +162,11 @@ def merge_node(state: ResearchState) -> Dict[str, Any]:
     return {
         "search_results": existing + merged,
         "loop_count": state.get("loop_count", 0) + 1,
+        # 重置内层循环状态：新素材来了，质量闭环从头开始
+        "rewrite_count": 0,
+        "quality_feedback": "",
+        "quality_passed": False,
+        "needs_more_info": False,
     }
 
 
@@ -196,10 +210,12 @@ def scrape_node(state: ResearchState) -> Dict[str, Any]:
 # 节点6：撰写调研报告
 # ------------------------------
 def write_report_node(state: ResearchState) -> Dict[str, Any]:
-    """基于网页正文 + 本地知识片段生成调研报告。"""
+    """基于网页正文 + 本地知识片段生成调研报告；带 quality_feedback 时为重写。"""
     topic = state["topic"]
     scraped_contents = state.get("scraped_contents", [])
     search_results = state.get("search_results", [])
+    quality_feedback = state.get("quality_feedback", "")
+    rewrite_count = state.get("rewrite_count", 0)
 
     parts = []
     for i, c in enumerate(scraped_contents):
@@ -218,9 +234,18 @@ def write_report_node(state: ResearchState) -> Dict[str, Any]:
     if len(context) > MAX_CONTEXT_LEN:
         context = context[-MAX_CONTEXT_LEN:]
 
+    # 判断是否重写（有质量反馈即视为重写）
+    is_rewrite = bool(quality_feedback.strip())
+    if is_rewrite:
+        rewrite_instruction = (
+            f"\n\n本次为重写。请根据以下评审改进意见，针对性优化报告：\n{quality_feedback}"
+        )
+    else:
+        rewrite_instruction = ""
+
     prompt = ChatPromptTemplate.from_template(
         """你是专业行业研究员，请基于以下检索资料，围绕主题「{topic}」撰写结构清晰的调研报告。
-要求：结构完整、逻辑严谨，所有信息必须来自给定资料，禁止编造。
+要求：结构完整、逻辑严谨，所有信息必须来自给定资料，禁止编造。{rewrite_instruction}
 
 检索资料：
 {context}
@@ -228,8 +253,13 @@ def write_report_node(state: ResearchState) -> Dict[str, Any]:
 请直接输出完整的调研报告正文。"""
     )
 
-    report = (prompt | get_llm()).invoke({"topic": topic, "context": context}).content
-    return {"report": report}
+    report = (prompt | get_llm()).invoke(
+        {"topic": topic, "context": context, "rewrite_instruction": rewrite_instruction}
+    ).content
+
+    # 重写时才累加 rewrite_count，第一次撰写不算
+    new_rewrite_count = rewrite_count + 1 if is_rewrite else rewrite_count
+    return {"report": report, "rewrite_count": new_rewrite_count}
 
 
 # ------------------------------
@@ -267,3 +297,49 @@ def critique_node(state: ResearchState) -> Dict[str, Any]:
         critique += "（已达最大检索次数，强制结束）"
 
     return {"is_passed": is_passed, "critique": critique}
+
+
+# ------------------------------
+# 节点8：文本质量评审（内层循环的评估器）
+# ------------------------------
+def quality_review_node(state: ResearchState) -> Dict[str, Any]:
+    """围绕主题从逻辑、结构、表达三维度评审写作质量，并判断质量差是否因缺信息。"""
+    topic = state["topic"]
+    report = state["report"]
+    rewrite_count = state.get("rewrite_count", 0)
+
+    prompt = ChatPromptTemplate.from_template(
+        """你是严格的报告质量评审专家。请围绕调研主题「{topic}」，从「逻辑严谨性、结构清晰度、表达专业性」三个维度评审以下调研报告。
+
+请严格按 JSON 格式输出，仅包含三个字段：
+- quality_passed: bool，质量合格为 true，有明显写作问题为 false
+- needs_more_info: bool，若质量差的主要原因是检索素材里缺少关键信息（而非写作水平）为 true
+- quality_feedback: string，具体改进意见（若缺信息，说明缺什么信息）
+
+调研报告内容：
+{report}"""
+    )
+
+    result = (prompt | get_llm()).invoke({"topic": topic, "report": report})
+
+    try:
+        parsed = _extract_json(result.content)
+        quality_passed = bool(parsed.get("quality_passed", True))
+        needs_more_info = bool(parsed.get("needs_more_info", False))
+        quality_feedback = parsed.get("quality_feedback", "")
+    except Exception:
+        quality_passed = True
+        needs_more_info = False
+        quality_feedback = "质量评审解析异常，默认通过"
+
+    # 内层防死循环：达到最大重写次数强制通过
+    if rewrite_count >= MAX_REWRITES:
+        quality_passed = True
+        needs_more_info = False
+        quality_feedback += "（已达最大重写次数，强制通过）"
+
+    return {
+        "quality_passed": quality_passed,
+        "needs_more_info": needs_more_info,
+        "quality_feedback": quality_feedback,
+    }

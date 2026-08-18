@@ -1,6 +1,6 @@
 # Research Agent — 基于 LangGraph 的多路检索调研 Agent
 
-一个基于 **LangGraph** 构建的智能调研 Agent：输入一个主题，自动完成「查询规划 → 双路并行检索（网页 + 本地知识库）→ 正文抓取 → 报告撰写 → 自动评审」的完整闭环，评审不通过会自动回溯补搜，直到报告质量达标或达到最大轮次。
+一个基于 **LangGraph** 构建的智能调研 Agent：输入一个主题，自动完成「查询规划 → 双路并行检索（网页 + 本地知识库）→ 正文抓取 → 报告撰写 → 双评审（信息完整性 + 文本质量）」的完整闭环，通过内外两套循环——信息不足自动补搜、写得不好自动重写——直到报告达标。
 
 本项目是对 LangGraph 官方 research-agent 模板的深度扩展，作为简历项目按阶段迭代开发。
 
@@ -11,7 +11,7 @@
 - **查询规划（plan）**：用 LLM 把调研主题拆解成多个角度互补的搜索查询词。
 - **并行双路检索（fan-out/fan-in）**：网页搜索（实时信息）与本地 RAG（私有/深度知识）同时执行，合并去重后统一进入下游。
 - **正文抓取（scrape）**：对网页结果抓取全文，弥补搜索摘要信息量不足的问题。
-- **自动评审回溯（critique loop）**：评审报告信息完整性，不通过则带反馈回到规划节点重新拆词补搜。
+- **双循环评审**：外层信息评审（信息不足→补搜）+ 内层质量评审（写得差→带反馈重写），并支持「缺数据逃逸」从内层升级到外层补搜。
 
 ## 二、技术架构
 
@@ -30,6 +30,7 @@ graph TD;
 	scrape(scrape)
 	write_report(write_report)
 	critique(critique)
+	quality_review(quality_review)
 	__end__([<p>__end__</p>]):::last
 	__start__ --> plan;
 	plan --> rag_search;
@@ -39,25 +40,29 @@ graph TD;
 	merge --> scrape;
 	scrape --> write_report;
 	write_report --> critique;
-	critique -->|is_passed=true| __end__;
+	critique -->|is_passed=true| quality_review;
 	critique -->|is_passed=false| plan;
+	quality_review -->|needs_more_info=true| plan;
+	quality_review -->|quality_passed=true| __end__;
+	quality_review -->|quality_passed=false| write_report;
 	classDef default fill:#f2f0ff,line-height:1.2
 	classDef first fill-opacity:0
 	classDef last fill:#bfb6fc
 ```
 
-> 此图由 `build_base_graph().get_graph().draw_mermaid()` 生成，`critique -->|is_passed=false| plan` 这条回溯边是手动补上的（LangGraph 的 mermaid 导出不渲染条件边，只显示 `critique --> __end__`）。
+> 节点结构来自 `build_base_graph().get_graph().draw_mermaid()`，条件边（`critique` 与 `quality_review` 的分支）为手动补上——LangGraph 的 mermaid 导出不渲染条件边。
 
 数据流转（State 是唯一共享状态，节点返回的字典自动合并回 State）：
 
 | 阶段 | 说明 |
 |------|------|
-| plan | `topic` + 上轮 `critique` → 生成 `search_queries` |
+| plan | `topic` + 评审反馈（信息缺口 / 缺数据）→ 生成 `search_queries` |
 | web_search / rag_search | 都只读 `search_queries`，分别写 `web_results` / `rag_results`（互不依赖，可并行） |
-| merge | 合并两路结果 → 打 `source` 标签、去重 → 写入 `search_results` |
+| merge | 合并两路结果 → 打 `source` 标签、去重 → 写入 `search_results`，并重置内层循环状态 |
 | scrape | 只抓 `source=="web"` 的 URL → `scraped_contents`（RAG 片段已含完整内容，跳过） |
-| write_report | 融合「网页正文 + 本地知识片段」→ 生成 `report` |
-| critique | 评审 → `is_passed` + `critique`，决定结束还是回溯 |
+| write_report | 融合「网页正文 + 本地知识片段」→ 生成 `report`；带 `quality_feedback` 时为重写 |
+| critique | 信息评审 → `is_passed` + `critique`：信息不足回 plan，充足进质量评审 |
+| quality_review | 质量评审 → `quality_passed` / `needs_more_info` / `quality_feedback`：决定结束 / 重写 / 补搜 |
 
 ## 三、技术栈
 
@@ -81,8 +86,8 @@ research_agent/
 ├── data/                # 本地知识库文档（md/txt，RAG 的数据源）
 └── src/
     ├── state.py         # ResearchState 图状态定义
-    ├── nodes.py         # 7 个业务节点实现
-    ├── graph.py         # 图构建与编译（fan-out/fan-in + 回溯）
+    ├── nodes.py         # 8 个业务节点实现
+    ├── graph.py         # 图构建与编译（fan-out/fan-in + 双循环）
     └── utils/
         ├── llm.py       # LLM / 搜索 / 抓取工具的懒加载工厂
         └── rag.py       # RAG：文档加载→分块→向量化→Milvus 建库→检索
@@ -155,9 +160,41 @@ docker compose down
 4. **source 字段的必要性**：RAG 结果无真实 URL，必须用 source 区分，否则 scrape 会误把文件路径当网页抓取
 5. **「并行」的执行语义**：同步节点 + `invoke()` 下，同一 superstep 的两个节点是顺序执行的（结构上是并行）；要真·时间重叠（网络 IO 与 RAG 同时跑），需用 `async def` 节点 + `ainvoke()`
 
+### 阶段2：双循环拆分（资料补全 + 文本质量闭环）
+
+**改动目标**：把「单层循环（只判断信息够不够）」升级为两套独立循环，区分「素材问题」和「写作问题」分别处理。
+
+**① 双循环设计**
+- **外层循环（资料补全）**：`critique` 判信息不足 → 回溯 `plan` 重搜，`loop_count >= 3` 强制通过
+- **内层循环（文本质量）**：`quality_review` 判写得差 → 回溯 `write_report` 带反馈重写，`rewrite_count >= 2` 强制通过
+- **逃逸机制**：质量评审发现「写不好是因为缺数据」→ `needs_more_info=True` → 升级到外层补搜
+
+**② State 改动**（`src/state.py`）
+- 新增 4 个字段：`quality_feedback`（质量反馈）、`quality_passed`（质量是否通过）、`needs_more_info`（逃逸开关）、`rewrite_count`（重写计数）
+
+**③ 节点改动**（`src/nodes.py`）
+- 新增 `quality_review_node`：围绕调研主题，从「逻辑严谨性、结构清晰度、表达专业性」三维度评写作质量，同时判断质量差是否因缺信息
+- 改造 `write_report_node`：读 `quality_feedback`，非空时为重写（prompt 注入改进意见 + `rewrite_count + 1`）
+- 改造 `merge_node`：合并后重置内层循环 4 个状态字段（新素材来了，质量闭环从头开始）
+- 改造 `plan_node`：按条件读两个反馈源——`is_passed=False` 用 `critique`（信息缺口）、`needs_more_info=True` 用 `quality_feedback`（缺数据）
+
+**④ Graph 改造**（`src/graph.py`）
+- 新增 `quality_review` 节点
+- `critique` 条件边改为二分支：`is_passed=False → plan` / `is_passed=True → quality_review`
+- 新增 `quality_review` 条件边（三分支）：`needs_more_info → plan` / `quality_passed → END` / 否则 `write_report`
+
+**关键设计决策（面试讲点）**：
+1. **Evaluator-Optimizer 模式**：quality_review 是评估器、write_report 是优化器，评估不合格驱动优化器迭代，是 Agent 系统经典模式
+2. **两套循环的本质差异**：资料补全优化「输入」（素材覆盖），文本质量优化「输出」（写作质量）
+3. **内层逃逸机制**：发现写不好是因为缺数据时不盲目重写，升级到外层补搜，体现对循环边界的把控
+4. **两层防死循环**：外层 `loop_count>=3`、内层 `rewrite_count>=2` 各自独立兜底
+5. **状态重置时机**：每次重搜后（merge）重置内层计数与反馈，新素材来了重新评估
+6. **重写后必过信息评审**：重写可能引入新内容或暴露新缺口，critique 作为安全门不跳过
+7. **反馈来源分流**：plan_node 按 `is_passed` / `needs_more_info` 两个开关决定用哪份反馈（逃逸场景下 `critique` 是「信息充分」，真正的缺口在 `quality_feedback`，只读 critique 会补错方向）
+
 ## 七、待办 / 后续阶段
 
-- [ ] 阶段2（待规划）
+- [ ] 阶段3（待规划）
 - [ ] 真并发（async 节点 + ainvoke）
 - [ ] LangSmith 可观测性接入
 - [ ] checkpointer 持久化 / 人工介入
