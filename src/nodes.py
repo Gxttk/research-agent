@@ -4,6 +4,7 @@ import re
 from typing import Any, Dict, List
 
 from langchain_core.prompts import ChatPromptTemplate
+from langgraph.types import interrupt
 
 from .utils.llm import get_llm, get_search_tool, get_extract_tool
 from .utils.rag import retrieve as rag_retrieve
@@ -356,3 +357,21 @@ def quality_review_node(state: Dict[str, Any]) -> Dict[str, Any]:
         "needs_more_info": needs_more_info,
         "quality_feedback": quality_feedback,
     }
+
+
+# ------------------------------
+# 节点9：人工审核（人在回路，Interrupt 中断）
+# ------------------------------
+def human_review_node(state: Dict[str, Any]) -> Dict[str, Any]:
+    """报告最终输出前暂停，等待人工审核；通过则结束，补充意见则回打磨子图重写。"""
+    print("  [human_review] 等待人工审核...", flush=True)
+    review = interrupt({
+        "report": state["report"],
+        "question": "请审核报告：回复'通过'结束，或输入具体修改意见",
+    })
+    # 恢复执行后，review 是用户传入的字符串
+    if isinstance(review, str) and review.strip() == "通过":
+        print("  [human_review] 审核通过", flush=True)
+        return {"quality_feedback": ""}  # 显式清空，避免条件边误判回打磨子图
+    print(f"  [human_review] 收到修改意见，返回打磨子图重写", flush=True)
+    return {"quality_feedback": str(review)}

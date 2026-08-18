@@ -1,6 +1,6 @@
-# Research Agent — 基于 LangGraph 的双循环子图架构调研 Agent
+# Research Agent — 基于 LangGraph 的双循环子图架构调研 Agent（含持久化与人在回路）
 
-一个基于 **LangGraph** 构建的智能调研 Agent：输入一个主题，自动完成「查询规划 → 双路并行检索（网页 + 本地知识库）→ 正文抓取 → 初稿撰写 → 信息评审 → 质量评审与重写迭代」的完整闭环。信息不足自动回溯补搜，写作质量不达标自动重写，缺数据时从内层循环逃逸到外层补搜。
+一个基于 **LangGraph** 构建的智能调研 Agent：输入一个主题，自动完成「查询规划 → 双路并行检索（网页 + 本地知识库）→ 正文抓取 → 初稿撰写 → 信息评审 → 质量评审与重写迭代 → 人工审核」的完整闭环。信息不足自动回溯补搜，写作质量不达标自动重写，缺数据时从内层循环逃逸到外层补搜，最终报告输出前支持人工审核与反馈重写。基于 PostgreSQL Checkpoint 实现状态持久化，支持中断恢复。
 
 本项目是对 LangGraph 官方 research-agent 模板的深度扩展，按阶段迭代开发，作为简历项目。
 
@@ -16,19 +16,22 @@
   - **内层（文本质量闭环）**：质量评审不通过 → 带反馈重写报告，不浪费搜索额度
   - **逃逸机制**：质量评审发现"写不好是因为缺数据"时，内层升级到外层补搜
 - **子图封装**：检索与打磨分别封装为独立子图，状态隔离、可独立调用、per-invocation 持久化。
+- **PostgreSQL Checkpoint 持久化**：每步状态快照存入 PostgreSQL，支持进程重启后断点恢复、多会话隔离（thread_id）。
+- **人在回路（Interrupt）**：报告最终输出前暂停等待人工审核，通过则结束，补充意见则自动回打磨子图重写。
 
 ## 二、技术架构
 
-### 主图（三层职责分离）
+### 主图（三层职责分离 + 人在回路）
 
 ```
 START → [检索子图] → critique（信息评审·主图门卫） → 条件边1
             ↑                                    ├─ is_passed=False → 回检索子图（外层重搜）
             │                                    └─ is_passed=True  → [打磨子图]
             │                                                            ↓
-            └──────────────── 条件边2 ←─────────────────────────────────┘
-                                 ├─ needs_more_info=True → 回检索子图（逃逸补搜）
-                                 └─ 否则 → END
+            │                                                    human_review（人工审核·中断）
+            │                                                            ↓ 条件边2
+            │                                                ┌─ 有修改意见 → 回打磨子图重写
+            └────────────────────────────────────────────────┴─ 通过 → END
 ```
 
 ### 检索子图（拿素材 + 写初稿）
@@ -226,9 +229,42 @@ docker compose down
 6. **初稿在检索子图、重写在打磨子图**：write_report 靠 quality_feedback 空/非空区分初稿和重写，天然适配两个子图
 7. **可复用性**：检索子图可独立 invoke 调用、独立测试
 
+### 阶段4：PostgreSQL Checkpoint 持久化 + Interrupt 人在回路
+
+**改动目标**：给主图挂载 PostgreSQL 持久化存储器，实现状态可恢复；在报告最终输出前插入人工审核中断，支持"暂停→人工审核→补充意见→重写"的人在回路流程。
+
+**① PostgreSQL Checkpoint 持久化**
+- `graph.py` 编译时传入 `PostgresSaver`，从 `POSTGRES_DSN` 环境变量读取连接串
+- 首次运行调用 `checkpointer.setup()` 自动建表（checkpoints / checkpoint_blobs / checkpoint_writes），幂等
+- 调用时必须传 `config={"configurable": {"thread_id": "..."}}`，thread_id 隔离不同会话
+- 子图不单独配 checkpointer，默认继承父图，遵循 per-invocation 语义（每次调用新 checkpoint_ns）
+
+**② Interrupt 人在回路**
+- 新增 `human_review_node`：调用 `interrupt()` 暂停图执行，把当前报告传给用户
+- 用户恢复时传入审核结果："通过"则走向 END，补充意见则写入 `quality_feedback` 回打磨子图重写
+- 重写后再次进入 human_review，可多轮审核直到通过
+
+**③ 主图条件边调整**
+- 打磨子图结束后不再直接 END，而是进入 `human_review`
+- 条件边2（human_review后）：`quality_feedback` 非空→回打磨子图，否则→END
+- 原条件边2（打磨后逃逸补搜）保留在打磨子图内部，由 `needs_more_info` 控制
+
+**④ run.py 中断恢复演示**
+- 自动生成 thread_id，第一次 invoke 会在 human_review 处中断
+- 检测 `graph.get_state(config).next` 判断是否中断，中断时提示用户输入
+- 用 `Command(resume=用户输入)` 恢复执行，循环直到图结束
+
+**关键设计决策（面试讲点）**：
+1. **为什么选 PostgreSQL 不选 Sqlite**：生产级持久化，支持并发访问、多实例部署；Sqlite 仅适合单机开发
+2. **PostgresSaver 连接管理**：不能用 `with` 上下文（会提前关连接），需持有对象保持连接存活
+3. **Interrupt 基于 Checkpoint 的原理**：interrupt 时状态写入 PostgreSQL，进程重启后同一 thread_id 可从断点恢复
+4. **thread_id 与会话隔离**：不同 thread_id 状态互不干扰，Postgres 按 thread_id + checkpoint_ns 索引
+5. **人在回路的业务价值**：关键决策点引入人工审核，降低纯自动化错误风险，适合报告生成、合同审核等场景
+6. **per-invocation 与 checkpoint_ns**：子图每次调用分配独立命名空间，子图快照与父图隔离，调用间不共享
+
 ## 七、待办 / 后续阶段
 
-- [ ] 阶段4：Checkpoint 持久化（SqliteSaver）+ Interrupt 人在回路
+- [x] 阶段4：Checkpoint 持久化（PostgreSQL）+ Interrupt 人在回路
 - [ ] 阶段5：流式输出（subgraphs=True + astream_events）
 - [ ] 真并发（async 节点 + ainvoke）
 - [ ] 工程化加固：状态裁剪、并发限流、异常降级、LangSmith 可观测
