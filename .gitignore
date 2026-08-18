@@ -10,6 +10,9 @@ venv/
 # 生成的报告产物
 outputs/
 
+# Milvus 向量库数据（docker compose 本地卷）
+volumes/
+
 # IDE
 .idea/
 .vscode/

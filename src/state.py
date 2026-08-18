@@ -13,7 +13,11 @@ class ResearchState(TypedDict):
     topic: str
     # 规划节点拆解出的搜索查询词
     search_queries: List[str]
-    # 检索到的素材列表（元素为 {"title", "url", "content"}）
+    # 网页检索结果（每轮独立，merge 后并入 search_results）
+    web_results: List[dict]
+    # 本地 RAG 检索结果（每轮独立，merge 后并入 search_results）
+    rag_results: List[dict]
+    # 合并后的统一素材池（元素含 source 字段："web" | "rag"）
     search_results: List[dict]
     # 已抓取正文的 url，避免重复抓取
     scraped_urls: List[str]

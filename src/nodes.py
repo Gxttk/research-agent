@@ -1,4 +1,4 @@
-"""核心业务节点：规划 → 多查询检索 → 正文抓取 → 撰写 → 评审。"""
+"""核心业务节点：规划 → 双路检索 → 合并 → 抓取 → 撰写 → 评审。"""
 import json
 import re
 from typing import Any, Dict, List
@@ -7,6 +7,7 @@ from langchain_core.prompts import ChatPromptTemplate
 
 from .state import ResearchState
 from .utils.llm import get_llm, get_search_tool, get_extract_tool
+from .utils.rag import retrieve as rag_retrieve
 
 # 单条摘要最大截断长度
 MAX_SNIPPET_LEN = 800
@@ -14,7 +15,7 @@ MAX_SNIPPET_LEN = 800
 MAX_SCRAPE_URLS = 4
 # 单篇正文最大保留长度
 MAX_SCRAPED_LEN = 2500
-# 撰写节点拼接上下文的总长度上限（保留最近抓取、更相关的内容）
+# 撰写节点拼接上下文的总长度上限
 MAX_CONTEXT_LEN = 12000
 # 每轮拆解的查询词数量
 NUM_QUERIES = 4
@@ -83,17 +84,14 @@ def plan_node(state: ResearchState) -> Dict[str, Any]:
 
 
 # ------------------------------
-# 节点2：多查询检索
+# 节点2：网页检索（只读 search_queries，写 web_results）
 # ------------------------------
-def search_node(state: ResearchState) -> Dict[str, Any]:
-    """遍历规划好的查询词逐一搜索，合并去重后追加到状态。"""
+def web_search_node(state: ResearchState) -> Dict[str, Any]:
+    """遍历查询词调用 Tavily，结果按 URL 去重后写入 web_results。"""
     queries = state.get("search_queries") or [state["topic"]]
-    loop_count = state.get("loop_count", 0)
 
-    existing = state.get("search_results", [])
-    seen_urls = {item["url"] for item in existing}
-    new_results = []
-
+    seen_urls = set()
+    results = []
     for q in queries:
         raw = get_search_tool().invoke(q)
         fetched = raw.get("results", []) if isinstance(raw, dict) else []
@@ -101,7 +99,7 @@ def search_node(state: ResearchState) -> Dict[str, Any]:
             url = item.get("url", "")
             if url and url not in seen_urls:
                 seen_urls.add(url)
-                new_results.append(
+                results.append(
                     {
                         "title": item.get("title", ""),
                         "url": url,
@@ -109,17 +107,60 @@ def search_node(state: ResearchState) -> Dict[str, Any]:
                     }
                 )
 
+    return {"web_results": results}
+
+
+# ------------------------------
+# 节点3：本地 RAG 检索（只读 search_queries，写 rag_results）
+# ------------------------------
+def rag_search_node(state: ResearchState) -> Dict[str, Any]:
+    """遍历查询词检索本地知识库，结果去重后写入 rag_results。"""
+    queries = state.get("search_queries") or [state["topic"]]
+
+    seen = set()
+    results = []
+    for q in queries:
+        try:
+            hits = rag_retrieve(q, top_k=3)
+        except Exception:
+            # RAG 检索失败不阻断流程（可能是 Milvus 未启动等）
+            hits = []
+        for h in hits:
+            key = h["url"]
+            if key not in seen:
+                seen.add(key)
+                results.append(h)
+
+    return {"rag_results": results}
+
+
+# ------------------------------
+# 节点4：合并（fan-in，统一格式 + 去重）
+# ------------------------------
+def merge_node(state: ResearchState) -> Dict[str, Any]:
+    """合并两路结果：打 source 标签、按 url 去重、写入统一素材池。"""
+    existing = state.get("search_results", [])
+    existing_urls = {r["url"] for r in existing}
+
+    merged = []
+    for r in state.get("web_results", []):
+        if r["url"] not in existing_urls:
+            merged.append({**r, "source": "web"})
+    for r in state.get("rag_results", []):
+        if r["url"] not in existing_urls:
+            merged.append({**r, "source": "rag"})
+
     return {
-        "search_results": existing + new_results,
-        "loop_count": loop_count + 1,
+        "search_results": existing + merged,
+        "loop_count": state.get("loop_count", 0) + 1,
     }
 
 
 # ------------------------------
-# 节点3：网页正文抓取
+# 节点5：网页正文抓取（只抓 web 来源，RAG 片段已含完整内容）
 # ------------------------------
 def scrape_node(state: ResearchState) -> Dict[str, Any]:
-    """对尚未抓取的搜索结果 URL 抓取网页正文，追加到 scraped_contents。"""
+    """只对网页来源（source == web）的 URL 抓取正文，RAG 片段跳过。"""
     results = state.get("search_results", [])
     scraped_urls = set(state.get("scraped_urls", []))
     scraped_contents = list(state.get("scraped_contents", []))
@@ -127,7 +168,9 @@ def scrape_node(state: ResearchState) -> Dict[str, Any]:
     new_urls = [
         r["url"]
         for r in results
-        if r.get("url") and r["url"] not in scraped_urls
+        if r.get("source") == "web"
+        and r.get("url")
+        and r["url"] not in scraped_urls
     ][:MAX_SCRAPE_URLS]
 
     if new_urls:
@@ -139,7 +182,7 @@ def scrape_node(state: ResearchState) -> Dict[str, Any]:
                 if content:
                     scraped_contents.append(content[:MAX_SCRAPED_LEN])
         except Exception:
-            # 抓取失败不阻断流程，撰写节点会回退使用搜索摘要
+            # 抓取失败不阻断流程，撰写节点会回退使用摘要
             pass
 
     scraped_urls.update(new_urls)
@@ -150,28 +193,30 @@ def scrape_node(state: ResearchState) -> Dict[str, Any]:
 
 
 # ------------------------------
-# 节点4：撰写调研报告
+# 节点6：撰写调研报告
 # ------------------------------
 def write_report_node(state: ResearchState) -> Dict[str, Any]:
-    """基于抓取的正文（优先）与搜索摘要（回退）生成调研报告。"""
+    """基于网页正文 + 本地知识片段生成调研报告。"""
     topic = state["topic"]
     scraped_contents = state.get("scraped_contents", [])
     search_results = state.get("search_results", [])
 
-    if scraped_contents:
-        parts = [
-            f"【正文资料 {i + 1}】\n{content}"
-            for i, content in enumerate(scraped_contents)
-        ]
-        context = "\n\n".join(parts)
-        # 超出上限时保留最近抓取的内容（更贴合最新信息）
-        if len(context) > MAX_CONTEXT_LEN:
-            context = context[-MAX_CONTEXT_LEN:]
-    else:
+    parts = []
+    for i, c in enumerate(scraped_contents):
+        parts.append(f"【网页正文 {i + 1}】\n{c}")
+    rag_chunks = [r["content"] for r in search_results if r.get("source") == "rag"]
+    for i, c in enumerate(rag_chunks):
+        parts.append(f"【本地知识库片段 {i + 1}】\n{c}")
+
+    context = "\n\n".join(parts)
+    if not context:
+        # 回退：用网页摘要
         context = "\n\n".join(
-            f"来源{i + 1}: {res['title']}\n内容摘要: {res['content']}\n链接: {res['url']}"
-            for i, res in enumerate(search_results)
+            f"来源{i + 1}: {r['title']}\n内容摘要: {r['content']}\n链接: {r['url']}"
+            for i, r in enumerate(search_results)
         )
+    if len(context) > MAX_CONTEXT_LEN:
+        context = context[-MAX_CONTEXT_LEN:]
 
     prompt = ChatPromptTemplate.from_template(
         """你是专业行业研究员，请基于以下检索资料，围绕主题「{topic}」撰写结构清晰的调研报告。
@@ -188,7 +233,7 @@ def write_report_node(state: ResearchState) -> Dict[str, Any]:
 
 
 # ------------------------------
-# 节点5：报告评审（判断是否回溯重搜）
+# 节点7：报告评审（判断是否回溯重搜）
 # ------------------------------
 def critique_node(state: ResearchState) -> Dict[str, Any]:
     """评审报告信息完整性，给出是否通过结论。"""

@@ -27,6 +27,8 @@ def main():
     initial_state = {
         "topic": topic,
         "search_queries": [],
+        "web_results": [],
+        "rag_results": [],
         "search_results": [],
         "scraped_urls": [],
         "scraped_contents": [],
@@ -44,6 +46,9 @@ def main():
     print(result["critique"])
     print(f"\n累计检索轮次：{result['loop_count']}")
     print(f"累计素材数量：{len(result['search_results'])}")
+    web_count = sum(1 for r in result["search_results"] if r.get("source") == "web")
+    rag_count = sum(1 for r in result["search_results"] if r.get("source") == "rag")
+    print(f"素材来源：网页 {web_count} 条 / 本地RAG {rag_count} 条")
     print(f"抓取正文数量：{len(result['scraped_contents'])}")
 
     # 报告落盘：写入 outputs 目录下的 markdown 文件
