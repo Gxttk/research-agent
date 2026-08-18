@@ -1,4 +1,4 @@
-"""程序入口：构建基准图并同步执行一次完整调研流程。"""
+"""程序入口：构建主图并同步执行一次完整调研流程。"""
 import re
 import sys
 from datetime import datetime
@@ -24,19 +24,17 @@ def main():
 
     graph = build_base_graph()
 
+    # 主图初始状态（只含跨子图字段，子图内部字段由各自 State 管理）
     initial_state = {
         "topic": topic,
-        "search_queries": [],
-        "web_results": [],
-        "rag_results": [],
         "search_results": [],
-        "scraped_urls": [],
         "scraped_contents": [],
-        "loop_count": 0,
-        "quality_feedback": "",
-        "quality_passed": False,
+        "report": "",
+        "critique": "",
+        "is_passed": False,
         "needs_more_info": False,
-        "rewrite_count": 0,
+        "quality_feedback": "",
+        "loop_count": 0,
     }
 
     print(f"开始调研主题：{topic}\n")
@@ -54,7 +52,6 @@ def main():
     rag_count = sum(1 for r in result["search_results"] if r.get("source") == "rag")
     print(f"素材来源：网页 {web_count} 条 / 本地RAG {rag_count} 条")
     print(f"抓取正文数量：{len(result['scraped_contents'])}")
-    print(f"报告重写次数：{result['rewrite_count']}")
 
     # 报告落盘：写入 outputs 目录下的 markdown 文件
     output_dir = Path("outputs")
@@ -67,6 +64,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-    
-

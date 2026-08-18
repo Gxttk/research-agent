@@ -5,7 +5,6 @@ from typing import Any, Dict, List
 
 from langchain_core.prompts import ChatPromptTemplate
 
-from .state import ResearchState
 from .utils.llm import get_llm, get_search_tool, get_extract_tool
 from .utils.rag import retrieve as rag_retrieve
 
@@ -21,6 +20,8 @@ MAX_CONTEXT_LEN = 12000
 NUM_QUERIES = 4
 # 内层循环最大重写次数（防死循环）
 MAX_REWRITES = 2
+# 外层循环最大检索轮次（防死循环）
+MAX_SEARCH_LOOPS = 3
 
 
 def _clean_text(text: str) -> str:
@@ -57,8 +58,9 @@ def _parse_queries(text: str, fallback: List[str]) -> List[str]:
 # ------------------------------
 # 节点1：查询规划（把主题拆成多个搜索词）
 # ------------------------------
-def plan_node(state: ResearchState) -> Dict[str, Any]:
+def plan_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """把主题（结合上轮评审反馈）拆解成多个互补的搜索查询词。"""
+    print("  [plan] 规划搜索词...", flush=True)
     topic = state["topic"]
 
     # 反馈有两个来源：信息评审（critique）说信息不足，质量评审（quality_feedback）说缺数据
@@ -95,13 +97,15 @@ def plan_node(state: ResearchState) -> Dict[str, Any]:
 # ------------------------------
 # 节点2：网页检索（只读 search_queries，写 web_results）
 # ------------------------------
-def web_search_node(state: ResearchState) -> Dict[str, Any]:
+def web_search_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """遍历查询词调用 Tavily，结果按 URL 去重后写入 web_results。"""
+    print("  [web_search] 网页检索中...", flush=True)
     queries = state.get("search_queries") or [state["topic"]]
 
     seen_urls = set()
     results = []
-    for q in queries:
+    for i, q in enumerate(queries, 1):
+        print(f"    web_search ({i}/{len(queries)}): {q[:30]}...", flush=True)
         raw = get_search_tool().invoke(q)
         fetched = raw.get("results", []) if isinstance(raw, dict) else []
         for item in fetched:
@@ -116,19 +120,22 @@ def web_search_node(state: ResearchState) -> Dict[str, Any]:
                     }
                 )
 
+    print(f"    [debug] web_search 搜到 {len(results)} 条结果", flush=True)
     return {"web_results": results}
 
 
 # ------------------------------
 # 节点3：本地 RAG 检索（只读 search_queries，写 rag_results）
 # ------------------------------
-def rag_search_node(state: ResearchState) -> Dict[str, Any]:
+def rag_search_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """遍历查询词检索本地知识库，结果去重后写入 rag_results。"""
+    print("  [rag_search] 本地知识库检索中...", flush=True)
     queries = state.get("search_queries") or [state["topic"]]
 
     seen = set()
     results = []
-    for q in queries:
+    for i, q in enumerate(queries, 1):
+        print(f"    rag_search ({i}/{len(queries)}): {q[:30]}...", flush=True)
         try:
             hits = rag_retrieve(q, top_k=3)
         except Exception:
@@ -146,10 +153,12 @@ def rag_search_node(state: ResearchState) -> Dict[str, Any]:
 # ------------------------------
 # 节点4：合并（fan-in，统一格式 + 去重）
 # ------------------------------
-def merge_node(state: ResearchState) -> Dict[str, Any]:
+def merge_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """合并两路结果：打 source 标签、按 url 去重、写入统一素材池。"""
+    print("  [merge] 合并两路素材...", flush=True)
     existing = state.get("search_results", [])
     existing_urls = {r["url"] for r in existing}
+    print(f"    [debug] merge收到 web_results={len(state.get('web_results', []))} rag_results={len(state.get('rag_results', []))} existing={len(existing)}", flush=True)
 
     merged = []
     for r in state.get("web_results", []):
@@ -173,8 +182,9 @@ def merge_node(state: ResearchState) -> Dict[str, Any]:
 # ------------------------------
 # 节点5：网页正文抓取（只抓 web 来源，RAG 片段已含完整内容）
 # ------------------------------
-def scrape_node(state: ResearchState) -> Dict[str, Any]:
+def scrape_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """只对网页来源（source == web）的 URL 抓取正文，RAG 片段跳过。"""
+    print("  [scrape] 抓取网页正文...", flush=True)
     results = state.get("search_results", [])
     scraped_urls = set(state.get("scraped_urls", []))
     scraped_contents = list(state.get("scraped_contents", []))
@@ -209,8 +219,10 @@ def scrape_node(state: ResearchState) -> Dict[str, Any]:
 # ------------------------------
 # 节点6：撰写调研报告
 # ------------------------------
-def write_report_node(state: ResearchState) -> Dict[str, Any]:
+def write_report_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """基于网页正文 + 本地知识片段生成调研报告；带 quality_feedback 时为重写。"""
+    is_rewrite = bool(state.get("quality_feedback", "").strip())
+    print(f"  [write_report] {'重写报告' if is_rewrite else '撰写初稿'}...", flush=True)
     topic = state["topic"]
     scraped_contents = state.get("scraped_contents", [])
     search_results = state.get("search_results", [])
@@ -265,12 +277,12 @@ def write_report_node(state: ResearchState) -> Dict[str, Any]:
 # ------------------------------
 # 节点7：报告评审（判断是否回溯重搜）
 # ------------------------------
-def critique_node(state: ResearchState) -> Dict[str, Any]:
+def critique_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """评审报告信息完整性，给出是否通过结论。"""
+    print("  [critique] 信息完整性评审...", flush=True)
     topic = state["topic"]
     report = state["report"]
     loop_count = state.get("loop_count", 0)
-    max_loop = 3  # 最大循环次数，防止死循环
 
     prompt = ChatPromptTemplate.from_template(
         """你是严格的报告评审专家，请评审以下报告是否充分覆盖主题「{topic}」。
@@ -292,7 +304,7 @@ def critique_node(state: ResearchState) -> Dict[str, Any]:
         is_passed = True
         critique = "评审解析异常，默认通过"
 
-    if loop_count >= max_loop:
+    if loop_count >= MAX_SEARCH_LOOPS:
         is_passed = True
         critique += "（已达最大检索次数，强制结束）"
 
@@ -302,8 +314,9 @@ def critique_node(state: ResearchState) -> Dict[str, Any]:
 # ------------------------------
 # 节点8：文本质量评审（内层循环的评估器）
 # ------------------------------
-def quality_review_node(state: ResearchState) -> Dict[str, Any]:
+def quality_review_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """围绕主题从逻辑、结构、表达三维度评审写作质量，并判断质量差是否因缺信息。"""
+    print("  [quality_review] 文本质量评审...", flush=True)
     topic = state["topic"]
     report = state["report"]
     rewrite_count = state.get("rewrite_count", 0)

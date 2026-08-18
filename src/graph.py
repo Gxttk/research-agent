@@ -1,69 +1,49 @@
-"""图构建与编译：规划 → 双路并行检索 → 合并 → 抓取 → 撰写 → 双评审。
+"""主图构建：检索子图 → critique 门卫 → 打磨子图，外层循环由主图控制。
 
-两套循环：
-- 外层（资料补全）：critique 判信息不足 → 回溯 plan 重搜
-- 内层（文本质量）：quality_review 判写得差 → 回溯 write 重写；判缺数据 → 逃逸回 plan 补搜
+三层职责分离：
+- 检索子图：拿素材 + 写初稿
+- critique（主图门卫）：评信息够不够，决定重搜还是进打磨
+- 打磨子图：质量评审 + 重写迭代，缺数据时逃逸回检索
 """
 from langgraph.graph import StateGraph, START, END
 
 from .state import ResearchState
-from .nodes import (
-    plan_node,
-    web_search_node,
-    rag_search_node,
-    merge_node,
-    scrape_node,
-    write_report_node,
-    critique_node,
-    quality_review_node,
-)
+from .nodes import critique_node, MAX_SEARCH_LOOPS
+from .subgraphs.research import build_research_subgraph
+from .subgraphs.polish import build_polish_subgraph
 
 
 def build_base_graph():
-    """构建并编译图。"""
+    """构建并编译主图。"""
     builder = StateGraph(ResearchState)
 
-    # 注册所有节点
-    builder.add_node("plan", plan_node)
-    builder.add_node("web_search", web_search_node)
-    builder.add_node("rag_search", rag_search_node)
-    builder.add_node("merge", merge_node)
-    builder.add_node("scrape", scrape_node)
-    builder.add_node("write_report", write_report_node)
+    # 编译子图，作为主图节点
+    research_subgraph = build_research_subgraph()
+    polish_subgraph = build_polish_subgraph()
+
+    # 注册节点
+    builder.add_node("research", research_subgraph)
     builder.add_node("critique", critique_node)
-    builder.add_node("quality_review", quality_review_node)
+    builder.add_node("polish", polish_subgraph)
 
-    # 串行边：START → plan
-    builder.add_edge(START, "plan")
+    # 主流程：检索 → 信息评审 → 打磨
+    builder.add_edge(START, "research")
+    builder.add_edge("research", "critique")
 
-    # fan-out：plan 同时触发两个检索节点
-    builder.add_edge("plan", "web_search")
-    builder.add_edge("plan", "rag_search")
-
-    # fan-in：两个检索节点都完成后 merge 才执行
-    builder.add_edge("web_search", "merge")
-    builder.add_edge("rag_search", "merge")
-
-    builder.add_edge("merge", "scrape")
-    builder.add_edge("scrape", "write_report")
-    builder.add_edge("write_report", "critique")
-
-    # 条件边1：信息评审——信息不足回溯 plan，信息充足进入质量评审
+    # 条件边1：信息评审——不足回检索重搜，充足进打磨
     def should_continue_info(state: ResearchState):
         if state["is_passed"]:
-            return "quality_review"
-        return "plan"
+            return "polish"
+        return "research"
 
     builder.add_conditional_edges("critique", should_continue_info)
 
-    # 条件边2：质量评审——缺数据逃逸回 plan / 合格结束 / 写作问题重写
-    def should_continue_quality(state: ResearchState):
-        if state["needs_more_info"]:
-            return "plan"
-        if state["quality_passed"]:
-            return END
-        return "write_report"
+    # 条件边2：打磨后——缺数据且未达上限则逃逸回检索，否则结束
+    def should_continue_polish(state: ResearchState):
+        if state.get("needs_more_info") and state.get("loop_count", 0) < MAX_SEARCH_LOOPS:
+            return "research"
+        return END
 
-    builder.add_conditional_edges("quality_review", should_continue_quality)
+    builder.add_conditional_edges("polish", should_continue_polish)
 
     return builder.compile()
