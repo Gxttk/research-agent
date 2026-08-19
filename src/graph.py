@@ -45,10 +45,15 @@ def build_base_graph(checkpointer=None):
 
     builder.add_conditional_edges("critique", should_continue_info)
 
-    # 打磨完成后进人工审核
-    builder.add_edge("polish", "human_review")
+    # 条件边2：打磨完成后——缺数据逃逸回检索补搜，正常进人工审核
+    def after_polish(state: ResearchState):
+        if state.get("needs_more_info"):
+            return "research"
+        return "human_review"
 
-    # 条件边2：人工审核——有修改意见回打磨子图重写，通过则结束
+    builder.add_conditional_edges("polish", after_polish)
+
+    # 条件边3：人工审核——有修改意见回打磨子图重写，通过则结束
     def after_human_review(state: ResearchState):
         if state.get("quality_feedback", "").strip():
             return "polish"
