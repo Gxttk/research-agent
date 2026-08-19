@@ -21,7 +21,7 @@
 
 ## 二、技术架构
 
-![ChatGPT Image 2026年8月19日 19_25_45](D:\googleDownload\ChatGPT Image 2026年8月19日 19_25_45.png)
+![系统架构图](images/architecture.png)
 
 ## 三、技术栈
 
