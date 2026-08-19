@@ -1,4 +1,4 @@
-# Research Agent — 基于 LangGraph 的双循环子图架构调研 Agent（含持久化与人在回路）
+# Research Agent — 基于 LangGraph 的双循环子图架构调研 Agent（含持久化与人在环）
 
 一个基于 **LangGraph** 构建的智能调研 Agent：输入一个主题，自动完成「查询规划 → 双路并行检索（网页 + 本地知识库）→ 正文抓取 → 初稿撰写 → 信息评审 → 质量评审与重写迭代 → 人工审核」的完整闭环。信息不足自动回溯补搜，写作质量不达标自动重写，缺数据时从内层循环逃逸到外层补搜，最终报告输出前支持人工审核与反馈重写。基于 PostgreSQL Checkpoint 实现状态持久化，支持中断恢复。
 
@@ -17,46 +17,11 @@
   - **逃逸机制**：质量评审发现"写不好是因为缺数据"时，内层升级到外层补搜
 - **子图封装**：检索与打磨分别封装为独立子图，状态隔离、可独立调用、per-invocation 持久化。
 - **PostgreSQL Checkpoint 持久化**：每步状态快照存入 PostgreSQL，支持进程重启后断点恢复、多会话隔离（thread_id）。
-- **人在回路（Interrupt）**：报告最终输出前暂停等待人工审核，通过则结束，补充意见则自动回打磨子图重写。
+- **人在环（Interrupt）**：报告最终输出前暂停等待人工审核，通过则结束，补充意见则自动回打磨子图重写。
 
 ## 二、技术架构
 
-### 主图（三层职责分离 + 人在回路）
-
-```
-START → [检索子图] → critique（信息评审·主图门卫） → 条件边1
-            ↑                                    ├─ is_passed=False → 回检索子图（外层重搜）
-            │                                    └─ is_passed=True  → [打磨子图]
-            │                                                            ↓
-            │                                                    human_review（人工审核·中断）
-            │                                                            ↓ 条件边2
-            │                                                ┌─ 有修改意见 → 回打磨子图重写
-            └────────────────────────────────────────────────┴─ 通过 → END
-```
-
-### 检索子图（拿素材 + 写初稿）
-
-```
-plan → ┌─ web_search（Tavily）─┐
-       └─ rag_search（本地RAG）─┘ → merge → scrape → write_report（初稿）→ END
-```
-
-### 打磨子图（质量优化闭环）
-
-```
-quality_review → 条件边
-  ├─ needs_more_info=True → END（缺数据，返回主图补搜）
-  ├─ quality_passed=True  → END（质量合格）
-  └─ quality_passed=False → write_report（重写）→ quality_review
-```
-
-数据流转（State 是唯一共享状态，节点返回的字典自动合并回 State）：
-
-| 阶段 | 说明 |
-|------|------|
-| 检索子图 | `topic` + 评审反馈 → 双路检索 → 合并去重 → 抓正文 → 写初稿，输出 `report` + 素材 |
-| critique（主图） | 评审报告信息完整性，输出 `is_passed` + `critique`，决定重搜还是进打磨 |
-| 打磨子图 | 质量评审（逻辑/结构/表达），不合格带反馈重写；缺数据则输出 `needs_more_info` 逃逸 |
+![ChatGPT Image 2026年8月19日 19_25_45](D:\googleDownload\ChatGPT Image 2026年8月19日 19_25_45.png)
 
 ## 三、技术栈
 
