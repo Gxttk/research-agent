@@ -262,9 +262,35 @@ docker compose down
 5. **人在回路的业务价值**：关键决策点引入人工审核，降低纯自动化错误风险，适合报告生成、合同审核等场景
 6. **per-invocation 与 checkpoint_ns**：子图每次调用分配独立命名空间，子图快照与父图隔离，调用间不共享
 
+### 阶段5：流式输出（astream_events 统一事件流）
+
+**改动目标**：实现节点进度实时展示 + LLM 报告逐字输出（打字机效果），提升长流程任务的用户体验。
+
+**① 新增 `run_async.py` 异步入口**
+- 用 `astream_events(version="v2")` 一个方法统一处理所有事件
+- `on_chain_start` / `on_chain_end`：节点开始/完成，打印进度
+- `on_chat_model_stream`：LLM token 流，过滤 `metadata.langgraph_node == "write_report"` 只显示报告正文的打字机效果
+- 中断时显示报告前2000字摘要，等待人工输入
+
+**② 中断与流式的关系**
+- interrupt 触发时当前流正常结束，恢复是另一次 `astream_events(Command(resume=...))` 调用
+- 用 `while "human_review" in state.next` 循环处理多轮审核
+
+**③ 异步持久化适配**
+- 用 `AsyncPostgresSaver`（`langgraph.checkpoint.postgres.aio`）替代同步 `PostgresSaver`
+- 异步上下文里用 `await graph.aget_state()` 替代 `graph.get_state()`
+- Windows 需指定 `SelectorEventLoop`（psycopg 异步连接不兼容默认的 ProactorEventLoop）
+
+**关键设计决策（面试讲点）**：
+1. **astream vs astream_events**：前者是图状态级（节点完成推送一次状态），后者是事件级（节点开始/结束、LLM token、工具调用）；生产环境推荐 astream_events
+2. **为什么不用 astream(subgraphs=True)**：返回 `(namespace, chunk)` 元组格式处理麻烦，astream_events 天然包含子图事件且格式统一
+3. **metadata.langgraph_node 过滤**：事件元数据里的节点名是注册名（如 "write_report"）不是函数名（如 "write_report_node"），用于过滤只显示报告正文的 token 流
+4. **中断=流结束，恢复=新流**：不能在一个 async for 里既处理中断又继续流，必须用 while 循环多次调用
+5. **同步节点与 astream 兼容**：LangGraph 在线程池跑同步节点，不阻塞事件循环；真并发 IO 建议改 async def
+
 ## 七、待办 / 后续阶段
 
 - [x] 阶段4：Checkpoint 持久化（PostgreSQL）+ Interrupt 人在回路
-- [ ] 阶段5：流式输出（subgraphs=True + astream_events）
+- [x] 阶段5：流式输出（astream_events 统一事件流）
 - [ ] 真并发（async 节点 + ainvoke）
 - [ ] 工程化加固：状态裁剪、并发限流、异常降级、LangSmith 可观测
