@@ -288,9 +288,42 @@ docker compose down
 4. **中断=流结束，恢复=新流**：不能在一个 async for 里既处理中断又继续流，必须用 while 循环多次调用
 5. **同步节点与 astream 兼容**：LangGraph 在线程池跑同步节点，不阻塞事件循环；真并发 IO 建议改 async def
 
+### 阶段6：工程化加固（异常兜底 + 状态裁剪 + 日志规范 + LangSmith）
+
+**改动目标**：补齐工业级 Agent 必备的异常处理、状态管控和可观测能力，拉开与学生 demo 的差距。
+
+**① 异常兜底（所有外部调用节点）**
+- `plan_node`：LLM 调用失败 → 回退到 `[topic]`，不阻断流程
+- `web_search_node`：单个查询词 Tavily 失败 → 跳过该词继续下一个，不影响其他查询
+- `rag_search_node`：Milvus 检索失败 → 跳过，记录 warning（已有 try-catch，补充日志）
+- `scrape_node`：正文抓取失败 → 回退使用摘要（已有 try-catch，补充日志，不再裸吞）
+- `write_report_node`：LLM 调用失败 → 返回降级提示，不抛异常崩溃
+- `critique_node` / `quality_review_node`：LLM 调用或 JSON 解析失败 → 默认通过，记录 warning
+
+**② 状态裁剪（merge_node）**
+- 新增 `MAX_SEARCH_RESULTS = 20` 常量，素材池超过上限时自动裁剪
+- 裁剪策略：优先保留已抓取正文的素材（scraped_urls 中的 URL），新素材次之
+- 防止多轮检索后 search_results 无限膨胀导致 token 爆炸
+
+**③ 日志规范化（loguru）**
+- 所有节点的 `print` 替换为 `loguru.logger`，支持级别控制（info/warning/error）
+- 入口脚本配置 `logger.remove() + logger.add(sys.stderr, format="{message}")`，保持简洁输出
+- 异常不再裸吞，统一用 `logger.warning` 记录错误原因，便于排查
+
+**④ LangSmith 可观测**
+- `.env` 开启 `LANGCHAIN_TRACING_V2=true`，零代码改动
+- 自动追踪每个节点的执行耗时、token 消耗、LLM 输入输出、错误堆栈
+- 支持子图嵌套调用链可视化
+
+**关键设计决策（面试讲点）**：
+1. **异常降级而非崩溃**：Agent 流程长、外部依赖多，单个节点失败不应导致整个流程中断；每个节点都有明确的降级策略
+2. **状态裁剪策略**：已抓取正文的素材优先保留（信息密度高），新素材次之（时效性强），避免多轮循环后 context 无限膨胀
+3. **loguru vs print**：分级日志支持生产环境按需过滤（如只看 warning），异常可追溯；print 无法做到
+4. **LangSmith 零侵入**：通过环境变量开启，不需要改业务代码，是 LangChain 生态的标准可观测方案
+
 ## 七、待办 / 后续阶段
 
 - [x] 阶段4：Checkpoint 持久化（PostgreSQL）+ Interrupt 人在回路
 - [x] 阶段5：流式输出（astream_events 统一事件流）
+- [x] 阶段6：工程化加固（异常兜底 + 状态裁剪 + 日志规范 + LangSmith）
 - [ ] 真并发（async 节点 + ainvoke）
-- [ ] 工程化加固：状态裁剪、并发限流、异常降级、LangSmith 可观测

@@ -1,10 +1,11 @@
-"""核心业务节点：规划 → 双路检索 → 合并 → 抓取 → 撰写 → 信息评审 → 质量评审。"""
+"""核心业务节点：规划 → 双路检索 → 合并 → 抓取 → 撰写 → 信息评审 → 质量评审 → 人工审核。"""
 import json
 import re
 from typing import Any, Dict, List
 
 from langchain_core.prompts import ChatPromptTemplate
 from langgraph.types import interrupt
+from loguru import logger
 
 from .utils.llm import get_llm, get_search_tool, get_extract_tool
 from .utils.rag import retrieve as rag_retrieve
@@ -23,6 +24,8 @@ NUM_QUERIES = 4
 MAX_REWRITES = 2
 # 外层循环最大检索轮次（防死循环）
 MAX_SEARCH_LOOPS = 3
+# 素材池最大条数（状态裁剪，防 token 爆炸）
+MAX_SEARCH_RESULTS = 20
 
 
 def _clean_text(text: str) -> str:
@@ -61,7 +64,7 @@ def _parse_queries(text: str, fallback: List[str]) -> List[str]:
 # ------------------------------
 def plan_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """把主题（结合上轮评审反馈）拆解成多个互补的搜索查询词。"""
-    print("  [plan] 规划搜索词...", flush=True)
+    logger.info("[plan] 规划搜索词...")
     topic = state["topic"]
 
     # 反馈有两个来源：信息评审（critique）说信息不足，质量评审（quality_feedback）说缺数据
@@ -88,10 +91,14 @@ def plan_node(state: Dict[str, Any]) -> Dict[str, Any]:
 请输出："""
     )
 
-    result = (prompt | get_llm()).invoke(
-        {"topic": topic, "n": NUM_QUERIES, "feedback": feedback}
-    )
-    queries = _parse_queries(result.content, fallback=[topic])
+    try:
+        result = (prompt | get_llm()).invoke(
+            {"topic": topic, "n": NUM_QUERIES, "feedback": feedback}
+        )
+        queries = _parse_queries(result.content, fallback=[topic])
+    except Exception as e:
+        logger.warning(f"[plan] LLM 调用失败，回退到主题本身作为查询词: {e}")
+        queries = [topic]
     return {"search_queries": queries}
 
 
@@ -100,15 +107,19 @@ def plan_node(state: Dict[str, Any]) -> Dict[str, Any]:
 # ------------------------------
 def web_search_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """遍历查询词调用 Tavily，结果按 URL 去重后写入 web_results。"""
-    print("  [web_search] 网页检索中...", flush=True)
+    logger.info("[web_search] 网页检索中...")
     queries = state.get("search_queries") or [state["topic"]]
 
     seen_urls = set()
     results = []
     for i, q in enumerate(queries, 1):
-        print(f"    web_search ({i}/{len(queries)}): {q[:30]}...", flush=True)
-        raw = get_search_tool().invoke(q)
-        fetched = raw.get("results", []) if isinstance(raw, dict) else []
+        logger.info(f"  web_search ({i}/{len(queries)}): {q[:30]}...")
+        try:
+            raw = get_search_tool().invoke(q)
+            fetched = raw.get("results", []) if isinstance(raw, dict) else []
+        except Exception as e:
+            logger.warning(f"  web_search 查询失败（已跳过）: {q[:30]}... 错误: {e}")
+            continue
         for item in fetched:
             url = item.get("url", "")
             if url and url not in seen_urls:
@@ -121,7 +132,7 @@ def web_search_node(state: Dict[str, Any]) -> Dict[str, Any]:
                     }
                 )
 
-    print(f"    [debug] web_search 搜到 {len(results)} 条结果", flush=True)
+    logger.info(f"  web_search 搜到 {len(results)} 条结果")
     return {"web_results": results}
 
 
@@ -130,17 +141,17 @@ def web_search_node(state: Dict[str, Any]) -> Dict[str, Any]:
 # ------------------------------
 def rag_search_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """遍历查询词检索本地知识库，结果去重后写入 rag_results。"""
-    print("  [rag_search] 本地知识库检索中...", flush=True)
+    logger.info("[rag_search] 本地知识库检索中...")
     queries = state.get("search_queries") or [state["topic"]]
 
     seen = set()
     results = []
     for i, q in enumerate(queries, 1):
-        print(f"    rag_search ({i}/{len(queries)}): {q[:30]}...", flush=True)
+        logger.info(f"  rag_search ({i}/{len(queries)}): {q[:30]}...")
         try:
             hits = rag_retrieve(q, top_k=3)
-        except Exception:
-            # RAG 检索失败不阻断流程（可能是 Milvus 未启动等）
+        except Exception as e:
+            logger.warning(f"  rag_search 检索失败（已跳过，可能是 Milvus 未启动）: {e}")
             hits = []
         for h in hits:
             key = h["url"]
@@ -148,18 +159,18 @@ def rag_search_node(state: Dict[str, Any]) -> Dict[str, Any]:
                 seen.add(key)
                 results.append(h)
 
+    logger.info(f"  rag_search 搜到 {len(results)} 条结果")
     return {"rag_results": results}
 
 
 # ------------------------------
-# 节点4：合并（fan-in，统一格式 + 去重）
+# 节点4：合并（fan-in，统一格式 + 去重 + 状态裁剪）
 # ------------------------------
 def merge_node(state: Dict[str, Any]) -> Dict[str, Any]:
-    """合并两路结果：打 source 标签、按 url 去重、写入统一素材池。"""
-    print("  [merge] 合并两路素材...", flush=True)
+    """合并两路结果：打 source 标签、按 url 去重、状态裁剪、写入统一素材池。"""
+    logger.info("[merge] 合并两路素材...")
     existing = state.get("search_results", [])
     existing_urls = {r["url"] for r in existing}
-    print(f"    [debug] merge收到 web_results={len(state.get('web_results', []))} rag_results={len(state.get('rag_results', []))} existing={len(existing)}", flush=True)
 
     merged = []
     for r in state.get("web_results", []):
@@ -169,8 +180,24 @@ def merge_node(state: Dict[str, Any]) -> Dict[str, Any]:
         if r["url"] not in existing_urls:
             merged.append({**r, "source": "rag"})
 
+    all_results = existing + merged
+
+    # 状态裁剪：超过上限时，优先保留已抓取正文的素材，新素材次之
+    if len(all_results) > MAX_SEARCH_RESULTS:
+        scraped_set = set(state.get("scraped_urls", []))
+        scraped = [r for r in all_results if r["url"] in scraped_set]
+        unscraped = [r for r in all_results if r["url"] not in scraped_set]
+        keep_unscraped = MAX_SEARCH_RESULTS - len(scraped)
+        if keep_unscraped > 0:
+            all_results = scraped + unscraped[-keep_unscraped:]
+        else:
+            all_results = scraped[-MAX_SEARCH_RESULTS:]
+        logger.info(
+            f"[merge] 素材裁剪: {len(existing) + len(merged)} → {len(all_results)} 条"
+        )
+
     return {
-        "search_results": existing + merged,
+        "search_results": all_results,
         "loop_count": state.get("loop_count", 0) + 1,
         # 重置内层循环状态：新素材来了，质量闭环从头开始
         "rewrite_count": 0,
@@ -185,7 +212,7 @@ def merge_node(state: Dict[str, Any]) -> Dict[str, Any]:
 # ------------------------------
 def scrape_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """只对网页来源（source == web）的 URL 抓取正文，RAG 片段跳过。"""
-    print("  [scrape] 抓取网页正文...", flush=True)
+    logger.info("[scrape] 抓取网页正文...")
     results = state.get("search_results", [])
     scraped_urls = set(state.get("scraped_urls", []))
     scraped_contents = list(state.get("scraped_contents", []))
@@ -206,9 +233,9 @@ def scrape_node(state: Dict[str, Any]) -> Dict[str, Any]:
                 content = (item.get("raw_content") or item.get("content") or "").strip()
                 if content:
                     scraped_contents.append(content[:MAX_SCRAPED_LEN])
-        except Exception:
-            # 抓取失败不阻断流程，撰写节点会回退使用摘要
-            pass
+            logger.info(f"  scrape 成功抓取 {len(scraped_contents)} 篇正文")
+        except Exception as e:
+            logger.warning(f"  scrape 抓取失败（将回退使用摘要）: {e}")
 
     scraped_urls.update(new_urls)
     return {
@@ -223,7 +250,7 @@ def scrape_node(state: Dict[str, Any]) -> Dict[str, Any]:
 def write_report_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """基于网页正文 + 本地知识片段生成调研报告；带 quality_feedback 时为重写。"""
     is_rewrite = bool(state.get("quality_feedback", "").strip())
-    print(f"  [write_report] {'重写报告' if is_rewrite else '撰写初稿'}...", flush=True)
+    logger.info(f"[write_report] {'重写报告' if is_rewrite else '撰写初稿'}...")
     topic = state["topic"]
     scraped_contents = state.get("scraped_contents", [])
     search_results = state.get("search_results", [])
@@ -266,9 +293,13 @@ def write_report_node(state: Dict[str, Any]) -> Dict[str, Any]:
 请直接输出完整的调研报告正文。"""
     )
 
-    report = (prompt | get_llm()).invoke(
-        {"topic": topic, "context": context, "rewrite_instruction": rewrite_instruction}
-    ).content
+    try:
+        report = (prompt | get_llm()).invoke(
+            {"topic": topic, "context": context, "rewrite_instruction": rewrite_instruction}
+        ).content
+    except Exception as e:
+        logger.error(f"[write_report] LLM 调用失败: {e}")
+        report = f"报告生成失败（LLM 调用异常: {e}），请稍后重试。"
 
     # 重写时才累加 rewrite_count，第一次撰写不算
     new_rewrite_count = rewrite_count + 1 if is_rewrite else rewrite_count
@@ -280,7 +311,7 @@ def write_report_node(state: Dict[str, Any]) -> Dict[str, Any]:
 # ------------------------------
 def critique_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """评审报告信息完整性，给出是否通过结论。"""
-    print("  [critique] 信息完整性评审...", flush=True)
+    logger.info("[critique] 信息完整性评审...")
     topic = state["topic"]
     report = state["report"]
     loop_count = state.get("loop_count", 0)
@@ -295,13 +326,13 @@ def critique_node(state: Dict[str, Any]) -> Dict[str, Any]:
 {report}"""
     )
 
-    result = (prompt | get_llm()).invoke({"topic": topic, "report": report})
-
     try:
+        result = (prompt | get_llm()).invoke({"topic": topic, "report": report})
         parsed = _extract_json(result.content)
         is_passed = bool(parsed.get("is_passed", True))
         critique = parsed.get("critique", "")
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[critique] 评审失败，默认通过: {e}")
         is_passed = True
         critique = "评审解析异常，默认通过"
 
@@ -317,7 +348,7 @@ def critique_node(state: Dict[str, Any]) -> Dict[str, Any]:
 # ------------------------------
 def quality_review_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """围绕主题从逻辑、结构、表达三维度评审写作质量，并判断质量差是否因缺信息。"""
-    print("  [quality_review] 文本质量评审...", flush=True)
+    logger.info("[quality_review] 文本质量评审...")
     topic = state["topic"]
     report = state["report"]
     rewrite_count = state.get("rewrite_count", 0)
@@ -334,14 +365,14 @@ def quality_review_node(state: Dict[str, Any]) -> Dict[str, Any]:
 {report}"""
     )
 
-    result = (prompt | get_llm()).invoke({"topic": topic, "report": report})
-
     try:
+        result = (prompt | get_llm()).invoke({"topic": topic, "report": report})
         parsed = _extract_json(result.content)
         quality_passed = bool(parsed.get("quality_passed", True))
         needs_more_info = bool(parsed.get("needs_more_info", False))
         quality_feedback = parsed.get("quality_feedback", "")
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[quality_review] 评审失败，默认通过: {e}")
         quality_passed = True
         needs_more_info = False
         quality_feedback = "质量评审解析异常，默认通过"
@@ -364,14 +395,14 @@ def quality_review_node(state: Dict[str, Any]) -> Dict[str, Any]:
 # ------------------------------
 def human_review_node(state: Dict[str, Any]) -> Dict[str, Any]:
     """报告最终输出前暂停，等待人工审核；通过则结束，补充意见则回打磨子图重写。"""
-    print("  [human_review] 等待人工审核...", flush=True)
+    logger.info("[human_review] 等待人工审核...")
     review = interrupt({
         "report": state["report"],
         "question": "请审核报告：回复'通过'结束，或输入具体修改意见",
     })
     # 恢复执行后，review 是用户传入的字符串
     if isinstance(review, str) and review.strip() == "通过":
-        print("  [human_review] 审核通过", flush=True)
+        logger.info("[human_review] 审核通过")
         return {"quality_feedback": ""}  # 显式清空，避免条件边误判回打磨子图
-    print(f"  [human_review] 收到修改意见，返回打磨子图重写", flush=True)
+    logger.info("[human_review] 收到修改意见，返回打磨子图重写")
     return {"quality_feedback": str(review)}

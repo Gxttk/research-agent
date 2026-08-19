@@ -21,10 +21,15 @@ if hasattr(sys.stdout, "reconfigure"):
 from dotenv import load_dotenv
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
+from loguru import logger
 
 from src.graph import build_base_graph
 
 load_dotenv()
+
+# 配置 loguru：简洁格式，只显示消息内容
+logger.remove()
+logger.add(sys.stderr, level="INFO", format="{message}")
 
 
 def _safe_filename(name: str, max_len: int = 40) -> str:
