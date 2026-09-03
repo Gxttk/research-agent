@@ -16,3 +16,6 @@ volumes/
 # IDE
 .idea/
 .vscode/
+
+# LangGraph CLI / langgraph dev 本地运行产物
+.langgraph_api/

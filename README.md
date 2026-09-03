@@ -18,6 +18,7 @@
 - **子图封装**：检索与打磨分别封装为独立子图，状态隔离、可独立调用、per-invocation 持久化。
 - **PostgreSQL Checkpoint 持久化**：每步状态快照存入 PostgreSQL，支持进程重启后断点恢复、多会话隔离（thread_id）。
 - **人在环（Interrupt）**：报告最终输出前暂停等待人工审核，通过则结束，补充意见则自动回打磨子图重写。
+- **FastAPI 服务化**：把命令行 Agent 封装为 HTTP/SSE 后端——POST 提交任务并以 SSE 实时推送节点进度与报告 token、GET 查询中断状态、POST 提交审核意见恢复、GET 拉取最终结果，自带 `/docs` 在线调试。
 
 ## 二、技术架构
 
@@ -33,12 +34,17 @@
 | 正文抓取 | TavilyExtract | 抓取网页全文 |
 | 向量化 | 阿里云 DashScope `text-embedding-v3`（dim=512） | 语义检索 |
 | 向量库 | Milvus standalone（Docker） | 本地知识库存储与相似度检索 |
+| 状态持久化 | PostgreSQL（LangGraph Checkpointer） | 快照存储、断点恢复、多会话隔离 |
+| 服务化 | FastAPI + Uvicorn | HTTP 接口、SSE 流式推送、Swagger 文档 |
+| 可观测 | LangSmith | 链路追踪、token 与耗时统计 |
 
 ## 四、项目结构
 
 ```
 research_agent/
-├── run.py               # 入口：跑完整调研流程 + 报告落盘 outputs/
+├── run.py               # 同步入口：跑完整调研流程 + 报告落盘 outputs/
+├── run_async.py         # 异步流式入口：astream_events 进度 + 打字机 + 中断恢复
+├── api.py               # FastAPI 服务化入口：HTTP/SSE 接口（启动后访问 /docs）
 ├── docker-compose.yml   # Milvus standalone 部署（etcd + minio + standalone）
 ├── .env                 # 密钥配置（已 gitignore）
 ├── .env.example         # 配置模板
@@ -66,10 +72,14 @@ docker compose up -d
 
 # 3. 准备本地知识库（把文档放进 data/，首次运行会自动建库）
 
-# 4. 运行调研
-python run.py "欢迎来龙餐馆的评价与票房预测"
+# 4. 运行调研（命令行）
+python run.py "主题"                 # 同步
+python run_async.py "主题"           # 异步流式：进度 + 打字机 + 中断恢复
 
-# 5.（可选）停止 Milvus
+# 5.（可选）启动 FastAPI 服务，浏览器开 http://127.0.0.1:8000/docs 在线调试
+python api.py                        # 默认 127.0.0.1:8000，可用 --host/--port 指定
+
+# 6.（可选）停止 Milvus
 docker compose down
 ```
 
@@ -286,9 +296,46 @@ docker compose down
 3. **loguru vs print**：分级日志支持生产环境按需过滤（如只看 warning），异常可追溯；print 无法做到
 4. **LangSmith 零侵入**：通过环境变量开启，不需要改业务代码，是 LangChain 生态的标准可观测方案
 
+### 阶段7：FastAPI 服务化（HTTP/SSE 后端 + 中断恢复接口）
+
+**改动目标**：把只能在命令行跑的 Agent 封装成可被前端/其他服务调用的 HTTP 后端，体现"Agent 工程落地"能力。图结构与节点零改动，只在最外层加一层服务。
+
+**① 接口设计（异步长任务 + 人在回路的标准四件套）**
+
+| 方法 | 路径 | 作用 |
+|------|------|------|
+| POST | `/research/stream` | 提交主题启动调研，以 SSE 流式返回进度与正文 |
+| GET | `/research/state/{thread_id}` | 查询中断状态与待审报告 |
+| POST | `/research/resume` | 提交审核意见（"通过"/修改意见），开新流恢复 |
+| GET | `/research/result/{thread_id}` | 拉取最终报告与统计（轮次、素材数） |
+| GET | `/` | 健康检查 |
+
+**② SSE 统一事件流**
+- 用 `text/event-stream` 按 `data: {json}\n\n` 逐条推送，事件类型：`thread_id`（首条，前端免读响应头即可拿会话 id）/ `node_start` / `node_end` / `token`（仅 write_report 正文）/ `error` / `done`
+- 复用阶段5的 `astream_events(version="v2")`，通过 `metadata.langgraph_node` 过滤只输出报告正文 token
+- **中断=本次流结束，恢复=另开一条新流**：流结束后用 `get_state` 判断是否停在 human_review，再调 resume
+
+**③ lifespan 全局资源管理**
+- 应用启动时建一次 `AsyncPostgresSaver` 与编译后的图，挂到 `app.state`，所有请求复用，避免每请求重复建连/建图
+
+**④ 异步持久化与 Windows 适配**
+- 异步服务用 `AsyncPostgresSaver`；Windows 下 psycopg 异步不兼容默认 ProactorEventLoop，需手动指定 `SelectorEventLoop`（`python api.py` 启动；命令行 `uvicorn` 会绕过该设置）
+
+**⑤ 健壮性兜底**
+- `/research/resume` 恢复前先 `aget_state` 校验：会话不存在、已结束或没停在 human_review 时返回 409 明确报错，而不是跑进图里抛 `KeyError: 'topic'`
+- SSE 流内部捕获异常并以 `error` 事件推给前端，不静默吞掉
+
+**关键设计决策（面试讲点）**：
+1. **接口数量由业务决定，不是固定模板**：因为是耗时几分钟的长任务 + 人在回路中断，才拆成"提交/查状态/恢复/取结果"；秒回的简单问答一个 POST /chat 即可
+2. **GET 与 POST 的取舍**：纯读取（state/result）用 GET、参数在 URL、幂等；触发动作（stream/resume）用 POST、参数在 body
+3. **为什么用 SSE 而不是一次性返回**：长任务需要实时进度与打字机效果，SSE 单向服务端推送最契合，且比 WebSocket 轻量
+4. **thread_id 为什么放进首条事件**：浏览器原生 EventSource 读不到自定义响应头，放流体内最通用
+5. **服务层与图逻辑解耦**：图、节点、子图一行不改，FastAPI 只是把 `astream_events`/`aget_state`/`Command(resume)` 包成 HTTP，体现分层设计
+
 ## 七、待办 / 后续阶段
 
 - [x] 阶段4：Checkpoint 持久化（PostgreSQL）+ Interrupt 人在回路
 - [x] 阶段5：流式输出（astream_events 统一事件流）
 - [x] 阶段6：工程化加固（异常兜底 + 状态裁剪 + 日志规范 + LangSmith）
+- [x] 阶段7：FastAPI 服务化（HTTP/SSE 后端 + 中断恢复接口）
 - [ ] 真并发（async 节点 + ainvoke）
