@@ -1,5 +1,10 @@
+# ============================================================
+# Research Agent 一体化编排：app + PostgreSQL + Milvus(etcd/minio/standalone)
+# 一条命令拉起整套系统：  docker compose up -d --build
+# 容器之间用"服务名"通信：app -> postgres:5432 / standalone:19530
+# ============================================================
 services:
-  # 元数据存储（etcd）
+  # ---------- Milvus 依赖：元数据存储 etcd ----------
   etcd:
     image: quay.io/coreos/etcd:v3.5.18
     environment:
@@ -16,7 +21,7 @@ services:
       timeout: 20s
       retries: 3
 
-  # 对象存储（向量数据文件）
+  # ---------- Milvus 依赖：对象存储 minio ----------
   minio:
     image: minio/minio:latest
     environment:
@@ -31,7 +36,7 @@ services:
       timeout: 20s
       retries: 3
 
-  # Milvus 服务本体（standalone 单机模式）
+  # ---------- Milvus 向量库本体（standalone 单机）----------
   standalone:
     image: milvusdb/milvus:v2.6.12
     command: ["milvus", "run", "standalone"]
@@ -42,7 +47,7 @@ services:
       - ./volumes/milvus:/var/lib/milvus
     ports:
       - "19530:19530"   # gRPC API
-      - "9091:9091"     # 健康检查/metrics
+      - "9091:9091"     # 健康检查 / metrics
     depends_on:
       - etcd
       - minio
@@ -52,3 +57,41 @@ services:
       start_period: 90s
       timeout: 20s
       retries: 3
+
+  # ---------- 新增：PostgreSQL（LangGraph Checkpoint 持久化）----------
+  postgres:
+    image: postgres:16
+    container_name: research-agent-pg
+    environment:
+      POSTGRES_USER: langgraph_user
+      POSTGRES_PASSWORD: "123456"
+      POSTGRES_DB: langgraph_db
+    volumes:
+      # 数据挂到宿主机目录，容器删除/重建数据不丢
+      - ./volumes/pgdata:/var/lib/postgresql/data
+    ports:
+      # 宿主机本地已装的 PostgreSQL 占着 5432，这里映射到 5433 避免冲突；
+      # app 在 compose 内网走服务名 postgres:5432，不经过这个映射
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langgraph_user -d langgraph_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ---------- 新增：FastAPI 应用 ----------
+  app:
+    build: .                        # 用当前目录 Dockerfile 构建镜像
+    container_name: research-agent-app
+    depends_on:
+      postgres:
+        condition: service_healthy    # 等数据库真正可连再启动 app
+      standalone:
+        condition: service_started    # Milvus 容器启动即可（发起调研时才真正连它）
+    env_file: .env                   # 先灌入 .env 里的各 API Key
+    environment:
+      # 用 compose 服务名覆盖 .env 里的 localhost（内网服务发现）
+      MILVUS_HOST: standalone
+      POSTGRES_DSN: postgresql://langgraph_user:123456@postgres:5432/langgraph_db
+    ports:
+      - "8000:8000"

@@ -1,0 +1,29 @@
+# 注意：langgraph / langgraph-checkpoint-postgres 不在此文件里一次性安装，
+# 而由 Dockerfile 分两步锁定到 1.2.11 / 3.0.5。
+# 原因：langchain 1.2.12 声明依赖 langgraph<1.2.0，与实际验证可用的 langgraph 1.2.11
+# 在"全新一轮解析"时直接冲突；分两轮安装即可共存（本地 conda 即是分步堆出来的状态，运行时兼容）。
+
+# ===== LangChain 生态（langchain-tavily 会带入 langchain 主包）=====
+langchain==1.2.12
+langchain-core==1.5.5
+langchain-deepseek==1.0.1
+langchain-tavily==0.2.17
+
+# ===== FastAPI 服务 =====
+fastapi==0.135.1
+uvicorn==0.46.0
+pydantic==2.12.5
+
+# ===== PostgreSQL 驱动（checkpoint saver 由 Dockerfile 第二步随 langgraph 一起装）=====
+psycopg[binary,pool]==3.3.3
+
+# ===== 向量库 / Embedding =====
+pymilvus==2.6.12
+dashscope==1.25.6
+
+# ===== 工具库 =====
+python-dotenv==1.2.1
+loguru==0.7.3
+requests==2.32.5
+pypdf==6.10.2
+pikepdf==10.5.1
